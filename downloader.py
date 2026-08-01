@@ -4,9 +4,11 @@
 import argparse
 import concurrent.futures
 import os
+import random
 import re
 import sys
 import threading
+import time
 
 import yt_dlp
 from openpyxl import Workbook
@@ -17,6 +19,37 @@ print_lock = threading.Lock()
 def log(msg):
     with print_lock:
         print(msg, flush=True)
+
+
+class RateLimiter:
+    """Serializes request start times across all worker threads with a randomized gap,
+    so parallel workers don't hammer YouTube in a burst that triggers IP throttling/bot checks."""
+
+    def __init__(self, min_interval: float = 0.0, max_interval: float = 0.0):
+        self.min_interval = min_interval
+        self.max_interval = max(max_interval, min_interval)
+        self._lock = threading.Lock()
+        self._next_allowed = 0.0
+
+    def wait(self):
+        if self.max_interval <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            delay = self._next_allowed - now
+            if delay > 0:
+                time.sleep(delay)
+                now = time.monotonic()
+            self._next_allowed = now + random.uniform(self.min_interval, self.max_interval)
+
+
+def base_ydl_opts(cookiefile=None, cookies_from_browser=None):
+    opts = {"quiet": True, "no_warnings": True, "noprogress": True}
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    if cookies_from_browser:
+        opts["cookiesfrombrowser"] = (cookies_from_browser,)
+    return opts
 
 
 def sanitize_folder_name(name: str, max_len: int = 150) -> str:
@@ -36,16 +69,14 @@ def read_urls(path: str):
     return urls
 
 
-def expand_urls(urls, min_views=None):
+def expand_urls(urls, min_views=None, cookiefile=None, cookies_from_browser=None):
     """Expand any channel/playlist URLs into individual video URLs. Plain video URLs pass through unchanged.
     If min_views is set, videos with fewer views are skipped (using view counts from the channel listing)."""
     expanded = []
     for url in urls:
         try:
             opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "noprogress": True,
+                **base_ydl_opts(cookiefile, cookies_from_browser),
                 "extract_flat": "in_playlist",
                 "skip_download": True,
             }
@@ -97,16 +128,25 @@ def write_xlsx(records, path):
     wb.save(path)
 
 
-def download_one(url: str, output_dir: str, quality: str, audio_only: bool, index: int, total: int):
+def download_one(
+    url: str,
+    output_dir: str,
+    quality: str,
+    audio_only: bool,
+    index: int,
+    total: int,
+    rate_limiter: RateLimiter,
+    cookiefile=None,
+    cookies_from_browser=None,
+):
     prefix = f"[{index}/{total}]"
     try:
         probe_opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "noprogress": True,
+            **base_ydl_opts(cookiefile, cookies_from_browser),
             "skip_download": True,
             "noplaylist": True,
         }
+        rate_limiter.wait()
         with yt_dlp.YoutubeDL(probe_opts) as probe:
             info = probe.extract_info(url, download=False)
 
@@ -132,9 +172,7 @@ def download_one(url: str, output_dir: str, quality: str, audio_only: bool, inde
 
         if audio_only:
             dl_opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "noprogress": True,
+                **base_ydl_opts(cookiefile, cookies_from_browser),
                 "noplaylist": True,
                 "format": "bestaudio/best",
                 "outtmpl": os.path.join(video_dir, "audio.%(ext)s"),
@@ -152,9 +190,7 @@ def download_one(url: str, output_dir: str, quality: str, audio_only: bool, inde
             else:
                 fmt = f"bestvideo[height<={quality}]+bestaudio/best[height<={quality}]"
             dl_opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "noprogress": True,
+                **base_ydl_opts(cookiefile, cookies_from_browser),
                 "noplaylist": True,
                 "format": fmt,
                 "outtmpl": os.path.join(video_dir, "video.%(ext)s"),
@@ -163,6 +199,7 @@ def download_one(url: str, output_dir: str, quality: str, audio_only: bool, inde
                 "fragment_retries": 5,
             }
 
+        rate_limiter.wait()
         with yt_dlp.YoutubeDL(dl_opts) as ydl:
             ydl.download([url])
 
@@ -191,6 +228,10 @@ def main():
     parser.add_argument("-q", "--quality", default="1080", help="Max video height, e.g. 720, 1080, or 'best' (default: 1080)")
     parser.add_argument("--audio-only", action="store_true", help="Download audio only, saved as mp3")
     parser.add_argument("--min-views", type=int, default=None, help="Skip videos with fewer than this many views (channel/playlist sources only)")
+    parser.add_argument("--sleep-interval", type=float, default=3.0, help="Minimum seconds to wait between requests, randomized (default: 3, use 0 to disable)")
+    parser.add_argument("--max-sleep-interval", type=float, default=7.0, help="Maximum seconds to wait between requests, randomized (default: 7)")
+    parser.add_argument("--cookies", metavar="FILE", default=None, help="Path to a Netscape-format cookies.txt file, for authenticated requests")
+    parser.add_argument("--cookies-from-browser", metavar="BROWSER", default=None, help="Load cookies from a local browser instead (e.g. chrome, firefox, edge, brave)")
     args = parser.parse_args()
 
     if os.path.isfile(args.source):
@@ -203,19 +244,40 @@ def main():
         sys.exit(1)
 
     log("Resolving input URL(s) (expanding any channel/playlist links)...")
-    urls = expand_urls(raw_urls, min_views=args.min_views)
+    urls = expand_urls(
+        raw_urls,
+        min_views=args.min_views,
+        cookiefile=args.cookies,
+        cookies_from_browser=args.cookies_from_browser,
+    )
     if not urls:
         print("No videos found to download.")
         sys.exit(1)
 
     os.makedirs(args.output, exist_ok=True)
     total = len(urls)
-    log(f"Found {total} video(s) total. Downloading with {args.workers} parallel workers (max quality: {args.quality}p)...")
+    log(
+        f"Found {total} video(s) total. Downloading with {args.workers} parallel workers "
+        f"(max quality: {args.quality}p, sleep {args.sleep_interval}-{args.max_sleep_interval}s between requests)..."
+    )
+
+    rate_limiter = RateLimiter(args.sleep_interval, args.max_sleep_interval)
 
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
         futures = [
-            executor.submit(download_one, url, args.output, args.quality, args.audio_only, i + 1, total)
+            executor.submit(
+                download_one,
+                url,
+                args.output,
+                args.quality,
+                args.audio_only,
+                i + 1,
+                total,
+                rate_limiter,
+                args.cookies,
+                args.cookies_from_browser,
+            )
             for i, url in enumerate(urls)
         ]
         for future in concurrent.futures.as_completed(futures):
